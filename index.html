@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Compare JSON responses and configuration files locally in your browser.">
+<title>JSON Diff Workspace</title>
+<style>
+:root{color-scheme:dark;--bg:#101521;--panel:#182132;--line:#36455c;--ink:#f0f4fc;--soft:#aebcd3;--accent:#78e0c3;--error:#ff9ca6}
+*{box-sizing:border-box}body{margin:0;font:1rem/1.5 system-ui,sans-serif;color:var(--ink);background:var(--bg)}
+main{max-width:1120px;margin:auto;padding:2.5rem 1.25rem 4rem}header{margin-bottom:1.6rem}header p{margin:.4rem 0;color:var(--soft)}
+h1{font-size:clamp(2rem,7vw,3.5rem);line-height:1.1;margin:.35rem 0}h2{margin:.2rem 0 .65rem;font-size:1.45rem}
+.kicker{color:var(--accent);font-size:.8rem;font-weight:750;letter-spacing:.14em;text-transform:uppercase}
+.actions{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;margin:1rem 0}.primary{background:var(--accent);color:#14221d;border-color:transparent}
+button{font:inherit;font-weight:650;background:#253147;color:var(--ink);border:1px solid var(--line);border-radius:.5rem;padding:.45rem .8rem;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.editors,.values{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+label{font-weight:700;display:block;margin-bottom:.45rem}
+textarea{width:100%;min-height:18rem;resize:vertical;border:1px solid var(--line);border-radius:.65rem;padding:.85rem;color:var(--ink);background:var(--panel);font:normal .88rem/1.55 ui-monospace,monospace;tab-size:2}
+.output{border-top:1px solid var(--line);padding-top:1rem;margin-top:1.4rem}ol{padding:0;list-style:none}li{padding:1rem;margin:.65rem 0;background:var(--panel);border:1px solid var(--line);border-radius:.65rem}
+li strong{margin-right:.6rem;display:inline-block}.add{color:#80e3ae}.remove{color:#ff9da7}.replace{color:#ffda8f}
+code{overflow-wrap:anywhere}.values h3{font-size:.8rem;color:var(--soft);margin:.55rem 0 .15rem}
+pre{font-size:.82rem;white-space:pre-wrap;overflow-wrap:anywhere;margin:0;background:var(--bg);padding:.5rem;border-radius:.35rem;max-height:12rem;overflow:auto}
+#message{min-height:1.5em;color:var(--soft);margin:.4rem 0}#message.error{color:var(--error)}.note{color:var(--soft);font-size:.85rem}
+@media(max-width:650px){.editors,.values{grid-template-columns:1fr}textarea{min-height:13rem}main{padding-top:1.6rem}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="kicker">Dev utility · Offline by design</div><h1>JSON Diff Workspace</h1><p>See what changed between two API responses or configuration files.</p><p class="note">Inputs stay in this tab. Nothing is sent or stored. Compare with Ctrl/⌘ + Enter.</p></header>
+<div class="editors">
+<div><label for="before">Before</label><textarea id="before" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder='{"name":"demo"}'></textarea></div>
+<div><label for="after">After</label><textarea id="after" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder='{"name":"demo","enabled":true}'></textarea></div>
+</div>
+<div class="actions">
+<button id="compare" class="primary" type="button">Compare JSON</button><button id="sample" type="button">Load example</button>
+<button id="swap" type="button">Swap sides</button><button id="clear" type="button">Clear</button>
+</div>
+<div id="message" role="status" aria-live="polite">Paste JSON on both sides or load an example.</div>
+<section class="output" aria-labelledby="resultsTitle">
+<h2 id="resultsTitle">Changes</h2>
+<div id="filters" class="actions" aria-label="Filter changes">
+<button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="add" aria-pressed="false">Added</button><button type="button" data-filter="remove" aria-pressed="false">Removed</button><button type="button" data-filter="replace" aria-pressed="false">Changed</button>
+<button type="button" id="download" disabled>Download report</button>
+</div>
+<ol id="results"></ol>
+<p id="more" class="note" hidden></p>
+<button type="button" id="showMore" hidden>Show 100 more</button>
+</section>
+</main>
+<script id="engine">
+const JsonDiff = (() => {
+  const INPUT_LIMIT = 250000, NODE_LIMIT = 50000, DEPTH_LIMIT = 100, CHANGE_LIMIT = 1500;
+  const own = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+  const kind = value => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+  const pointer = (path, key) => {
+    const next = path + "/" + String(key).replace(/~/g, "~0").replace(/\//g, "~1");
+    if (next.length > 2048) throw new Error("A JSON Pointer exceeds 2,048 characters. Narrow the input or shorten the keys.");
+    return next;
+  };
+  function parse(raw, label = "Input") {
+    if (raw.length > INPUT_LIMIT) throw new Error(label + ": max 250,000 characters.");
+    let value;
+    try { value = JSON.parse(raw); }
+    catch (error) { throw new Error(label + ": " + error.message); }
+    let count = 0;
+    const stack = [[value, 0]];
+    while (stack.length) {
+      const [item, depth] = stack.pop();
+      if (++count > NODE_LIMIT) throw new Error(label + ": max 50,000 JSON nodes.");
+      if (depth > DEPTH_LIMIT) throw new Error(label + ": max 100 levels of nesting.");
+      if (item !== null && typeof item === "object") {
+        for (const key of Object.keys(item)) stack.push([item[key], depth + 1]);
+      }
+      if (typeof item === "number" && !Number.isFinite(item))
+        throw new Error(label + ": number exceeds JavaScript's finite range.");
+    }
+    return value;
+  }
+  function compare(before, after) {
+    const changes = [], stack = [["", before, after, true, true]];
+    while (stack.length) {
+      const [path, a, b, hasA, hasB] = stack.pop();
+      if (!hasA || !hasB) changes.push(hasA ? { op: "remove", path, before: a } : { op: "add", path, after: b });
+      else if (a === b) continue;
+      else {
+        const t = kind(a);
+        if ((t === "object" || t === "array") && t === kind(b)) {
+          const keys = t === "array" ? Array.from({length: Math.max(a.length, b.length)}, (_, i) => i) :
+            [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+          for (let i = keys.length - 1; i >= 0; i--) {
+            const key = keys[i], hasA = own(a, key), hasB = own(b, key);
+            stack.push([pointer(path, key), hasA ? a[key] : undefined, hasB ? b[key] : undefined, hasA, hasB]);
+          }
+        } else changes.push({ op: "replace", path, before: a, after: b });
+      }
+      if (changes.length > CHANGE_LIMIT) return {changes: changes.slice(0, CHANGE_LIMIT), truncated: true};
+    }
+    return {changes, truncated: false};
+  }
+  return { parse, compare };
+})();
+</script>
+<script id="ui">
+(() => {
+  const el = id => document.getElementById(id);
+  const buttons = [...document.querySelectorAll("[data-filter]")];
+  const labels = {add:"Added",remove:"Removed",replace:"Changed"};
+  let report = null, filter = "all", limit = 100;
+  function announce(text, error = false) {
+    el("message").textContent = text;
+    el("message").classList.toggle("error", error);
+  }
+  function show() {
+    const changes = report?.changes ?? [];
+    const subset = filter === "all" ? changes : changes.filter(item => item.op === filter);
+    for (const btn of buttons) {
+      const key = btn.dataset.filter;
+      const count = key === "all" ? changes.length : changes.filter(item => item.op === key).length;
+      btn.textContent = (labels[key] ?? "All") + (report ? " (" + count + ")" : "");
+      btn.setAttribute("aria-pressed", String(key === filter));
+      btn.disabled = !report;
+    }
+    el("download").disabled = !report;
+    const frag = document.createDocumentFragment();
+    for (const change of subset.slice(0, limit)) {
+      const row = document.createElement("li");
+      const badge = document.createElement("strong");
+      badge.textContent = labels[change.op];
+      badge.className = change.op;
+      const path = document.createElement("code");
+      path.textContent = change.path || "(root)";
+      row.append(badge, path);
+      const values = document.createElement("div");
+      values.className = "values";
+      for (const field of ["before","after"]) {
+        if (!Object.hasOwn(change, field)) continue;
+        const cell = document.createElement("div"), name = document.createElement("h3"), preview = document.createElement("pre");
+        name.textContent = field === "before" ? "Before" : "After";
+        const content = JSON.stringify(change[field], null, 2);
+        preview.textContent = content.length > 1800 ? content.slice(0,1800) + "\n… Full value in report." : content;
+        cell.append(name, preview); values.append(cell);
+      }
+      row.append(values); frag.append(row);
+    }
+    el("results").replaceChildren(frag);
+    el("showMore").hidden = subset.length <= limit;
+    el("more").hidden = !report;
+    el("more").textContent = !report ? "" : "Showing " + Math.min(limit, subset.length) + " of " + subset.length +
+      (report.truncated ? " displayed changes. Results are capped; narrow your inputs for a complete comparison." : " changes in this view.");
+  }
+  function reset(text) { report = null; filter = "all"; limit = 100; announce(text); show(); }
+  function compare() {
+    try {
+      report = JsonDiff.compare(JsonDiff.parse(el("before").value, "Before"), JsonDiff.parse(el("after").value, "After"));
+      filter = "all"; limit = 100;
+      const n = report.changes.length;
+      announce(n ? (report.truncated ? "Showing first " : "Found ") + n + (n === 1 ? " change." : " changes.") : "Both JSON values match.");
+    } catch (error) {
+      report = null;
+      announce(error.message, true);
+    }
+    show();
+  }
+  for (const id of ["before", "after"])
+    el(id).addEventListener("input", () => reset("Inputs changed. Compare again to refresh results."));
+  el("compare").onclick = compare;
+  el("sample").onclick = () => {
+    const before = {app:"Order API", revision:2, flags:{beta:false,legacy:true}, retries:[100,300]};
+    const after = {app:"Order API", revision:3, flags:{beta:true}, retries:[100,300,750], region:"eu-west"};
+    el("before").value = JSON.stringify(before,null,2);
+    el("after").value = JSON.stringify(after,null,2);
+    compare();
+  };
+  el("swap").onclick = () => {
+    [el("before").value, el("after").value] = [el("after").value, el("before").value];
+    if (report) compare(); else reset("Sides swapped.");
+  };
+  el("clear").onclick = () => { el("before").value = el("after").value = ""; reset("Inputs cleared."); el("before").focus(); };
+  for (const btn of buttons) btn.onclick = () => { filter = btn.dataset.filter; limit = 100; show(); };
+  el("showMore").onclick = () => { limit += 100; show(); };
+  el("download").onclick = () => {
+    if (!report) return;
+    const blob = new Blob([JSON.stringify(report,null,2)], {type:"application/json"});
+    const url = URL.createObjectURL(blob), a = document.createElement("a");
+    a.href = url; a.download = "json-diff-report.json"; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+  document.addEventListener("keydown", event => {
+    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") { event.preventDefault(); compare(); }
+  });
+  show();
+})();
+</script>
+</body>
+</html>
